@@ -1,3 +1,7 @@
+// read_test_counter.c
+// Dumps the probe-side counter (events written to a ring buffer), shared by the
+// probe sets of all pods and pinned by main_controller at /sys/fs/bpf/test_counter.
+// Run on the host, like read_counter (dispatcher-side counter and drop map).
 #include <bpf/bpf.h>
 #include <stdio.h>
 #include <stdlib.h>

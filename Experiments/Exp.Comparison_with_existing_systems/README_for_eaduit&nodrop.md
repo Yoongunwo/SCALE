@@ -51,7 +51,7 @@ Resources are immutable on a running pod. To change N, recreate it:
 kubectl replace --force -f eaudit/pod.yaml
 ```
 
-The pod mounts the host directory `/home/yoon/eaudit` at `/tmp/log`, so anything
+The pod mounts the host directory `/var/log/eaudit` at `/tmp/log`, so anything
 written there is already on the node -- no `kubectl cp` needed.
 
 ## 2. Find the target PID

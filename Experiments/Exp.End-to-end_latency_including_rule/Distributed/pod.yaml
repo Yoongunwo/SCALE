@@ -14,7 +14,7 @@ spec:
     spec:
       containers:
         - name: sys-gen
-          image: yoongunwo/sys_gen:1.1-manual
+          image: # Custom Benchmark image
           imagePullPolicy: IfNotPresent
           resources:
             requests:
@@ -22,7 +22,7 @@ spec:
             limits:
               cpu: '100m'
         - name: proxy
-          image: yoongunwo/yoon_proxy:1.5-syscall-analysis-falco_style
+          image: # Distributed eBPF + rule engine image (Distributed/Sidecar/Dockerfile)
           imagePullPolicy: Always
           securityContext:
             privileged: true
@@ -72,7 +72,7 @@ spec:
             type: DirectoryOrCreate
         - name: log
           hostPath:
-            path: /home/yoon/logs
+            path: /var/log/scale-exp  # host directory for logs
             type: DirectoryOrCreate
       nodeSelector:
         kubernetes.io/hostname: w-1
@@ -94,7 +94,7 @@ spec:
     spec:
       containers:
         - name: sys-gen
-          image: yoongunwo/sys_gen:1.1-manual
+          image: # Custom Benchmark image
           imagePullPolicy: IfNotPresent
           resources:
             requests:
@@ -102,7 +102,7 @@ spec:
             limits:
               cpu: '100m'
         - name: proxy
-          image: yoongunwo/yoon_proxy:1.5-syscall-analysis-falco_style
+          image: # Distributed eBPF + rule engine image (Distributed/Sidecar/Dockerfile)
           imagePullPolicy: Always
           securityContext:
             privileged: true
@@ -152,7 +152,7 @@ spec:
             type: DirectoryOrCreate
         - name: log
           hostPath:
-            path: /home/yoon/logs
+            path: /var/log/scale-exp  # host directory for logs
             type: DirectoryOrCreate
       nodeSelector:
         kubernetes.io/hostname: w-1

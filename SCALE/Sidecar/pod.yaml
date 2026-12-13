@@ -21,25 +21,83 @@ spec:
               cpu: '200m'
             limits:
               cpu: '200m'
+
+        # Base Monitoring Container: receives the pod's events by default.
+        # Unprivileged: it only consumes the ring buffer fd handed over by the
+        # Manager (Control). Ring buffer size is set on the Manager side (RINGBUF_POW2).
         - name: proxy
           image: # SCALE Proxy Image
           imagePullPolicy: IfNotPresent
-          securityContext:
-            privileged: true
           env:
-            - name: RINGBUF_POW2
-              value: '20'
+            - name: MONITOR_ROLE
+              value: base
+            # - name: RINGBUF_POLL_MS        # epoll timeout, default 50
+            #   value: '50'
+            # - name: MONITOR_PRINT_EVENTS   # 1 copies events to stdout
+            #   value: '0'
+          securityContext: &monitor-security
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            # Without CAP_SYS_ADMIN/CAP_BPF/CAP_PERFMON, the runtime default profile
+            # denies bpf() and perf_event_open().
+            seccompProfile:
+              type: RuntimeDefault
           volumeMounts:
-            - name: bpf
-              mountPath: /sys/fs/bpf
-              mountPropagation: Bidirectional
+            # The Manager connects to /run/monitor/ringbuf.sock via /proc/<pid>/root
+            - name: monitor-sock
+              mountPath: /run/monitor
+            # syscall_log_<pod>_base.txt (read with kubectl cp / kubectl exec)
+            - name: monitor-log
+              mountPath: /var/log/monitor
+          # Both monitors use request 0 and act only through their limits: whichever
+          # monitor is on standby (no CPU used) then reserves nothing on the node.
+          # requests.cpu must be written as '0': if omitted it defaults to the limit.
+          # Trade-off: with request 0 the cgroup cpu.weight is minimal, so under
+          # node-wide CPU contention a monitor may get less than its limit.
           resources:
             requests:
-              cpu: '100m'
+              cpu: '0'
             limits:
-              cpu: '100m'
+              cpu: '100m'   # base allocation
+
+        # Prioritized Monitoring Container: same image with a larger CPU limit.
+        # Standby (blocked on its socket, no CPU used) until NG-CRS prioritizes
+        # this pod; the Manager then moves the pod's events here, and back to
+        # proxy when the score falls below theta_off. Request 0 as above.
+        - name: proxy-prioritized
+          image: # SCALE Proxy Image
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MONITOR_ROLE
+              value: prioritized
+          securityContext: *monitor-security
+          volumeMounts:
+            - name: monitor-sock-prioritized
+              mountPath: /run/monitor
+            - name: monitor-log
+              mountPath: /var/log/monitor
+          resources:
+            requests:
+              cpu: '0'
+            limits:
+              cpu: '200m'   # base allocation + increment
+
       volumes:
-        - name: bpf
-          hostPath:
-            path: /sys/fs/bpf
-            type: DirectoryOrCreate
+        # Each monitor has its own socket volume, mounted only into that container,
+        # so neither the application nor the other monitor can reach it.
+        - name: monitor-sock
+          emptyDir:
+            medium: Memory
+        - name: monitor-sock-prioritized
+          emptyDir:
+            medium: Memory
+        # Shared by the two monitors only: syscall_log_<pod>_{base,prioritized}.txt
+        - name: monitor-log
+          emptyDir: {}

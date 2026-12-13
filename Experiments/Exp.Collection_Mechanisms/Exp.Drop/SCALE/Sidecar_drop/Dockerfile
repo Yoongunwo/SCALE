@@ -1,26 +1,29 @@
-# FROM libbpf image
+FROM ubuntu:22.04 AS build
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y \
-    make \
-    clang \
-    llvm \
+# linux-libc-dev only provides the BPF ring buffer constants (linux/bpf.h)
+RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
-    libelf-dev \
-    libbpf-dev \
-    libz-dev \
-    iproute2 \
-    pkg-config \
-    libjansson-dev \
-    linux-headers-{Kernel Version} \
-    bc 
+    make \
+    libc6-dev \
+    linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY . .
+COPY Makefile .
+COPY src ./src
+RUN make
 
-# mkdir ./log
-RUN mkdir -p ./log
+FROM ubuntu:22.04
 
-# ENTRYPOINT ["sh", "-c", "make RINGBUF_POW2=$RINGBUF_POW2 && ./build/syscall_collector 1"]
-ENTRYPOINT sh -c 'echo RINGBUF_POW2=$RINGBUF_POW2 && make RINGBUF_POW2=$RINGBUF_POW2 && ./build/syscall_collector 1 & exec sleep infinity'
+COPY --from=build /app/build/syscall_collector /app/syscall_collector
 
+# The log volume (emptyDir) is mounted here, so 'kubectl exec -c proxy ... syscall_log.txt'
+# with a relative path keeps working.
+WORKDIR /var/log/monitor
+
+USER 65534:65534
+
+# The collector runs in the background so the container stays up after it is
+# stopped (SIGINT/SIGTERM flushes the log) and the log can still be read.
+CMD ["sh", "-c", "/app/syscall_collector & exec sleep infinity"]

@@ -1,3 +1,7 @@
+// Container-Specific Probe template.
+// Loaded by the Manager (main_controller) once per pod; each load gets its own
+// ringbuf_local, whose fd is handed to that pod's unprivileged monitor.
+// Programs are never attached: the dispatcher reaches them only via tail call.
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>

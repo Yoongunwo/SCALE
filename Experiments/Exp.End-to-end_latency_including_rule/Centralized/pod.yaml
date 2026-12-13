@@ -11,7 +11,7 @@ spec:
 
   containers:
     - name: proxy
-      image: yoongunwo/central_ebpf:1.0-analysis-falco_style
+      image: # Centralized eBPF + rule engine image (Centralized/Dockerfile)
       imagePullPolicy: Always
       securityContext:
         privileged: true
@@ -59,7 +59,7 @@ spec:
         type: DirectoryOrCreate
     - name: log
       hostPath:
-        path: /home/yoon/logs
+        path: /var/log/scale-exp  # host directory for logs
         type: DirectoryOrCreate
 
 ---
@@ -79,7 +79,7 @@ spec:
     spec:
       containers:
         - name: sys-gen
-          image: yoongunwo/sys_gen:1.1-manual
+          image: # Custom Benchmark image
           imagePullPolicy: Always
           resources:
             requests:

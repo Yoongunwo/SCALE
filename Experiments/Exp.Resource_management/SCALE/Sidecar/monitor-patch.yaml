@@ -1,0 +1,72 @@
+# Adds SCALE's two Monitoring Containers to an Online Boutique Deployment.
+# Apply to every microservice (see ../../README.md):
+#   kubectl patch deployment <name> --type strategic --patch-file monitor-patch.yaml
+# Containers and volumes are merged by name, so the application container is kept.
+#
+# Monitoring budget (paper): 33% vCPU for 11 microservices.
+#   Policy runs:  proxy 25m (2.5%), proxy-prioritized 80m (2.5% + 5.5% reserve),
+#                 Resource Manager with --max-prioritized 1
+#   Uniform run:  proxy 30m (3%), Resource Manager not started
+spec:
+  template:
+    spec:
+      containers:
+        # Base Monitoring Container: receives the pod's events by default.
+        - name: proxy
+          image: # SCALE Proxy Image (built from Sidecar/Dockerfile)
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MONITOR_ROLE
+              value: base
+          securityContext: &monitor-security
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: monitor-sock
+              mountPath: /run/monitor
+            - name: monitor-log
+              mountPath: /var/log/monitor
+          resources:
+            requests:
+              cpu: '0'
+            limits:
+              cpu: '25m'      # policy runs
+              # cpu: '30m'    # uniform run
+
+        # Prioritized Monitoring Container: standby until the policy scales the pod up.
+        - name: proxy-prioritized
+          image: # SCALE Proxy Image (built from Sidecar/Dockerfile)
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MONITOR_ROLE
+              value: prioritized
+          securityContext: *monitor-security
+          volumeMounts:
+            - name: monitor-sock-prioritized
+              mountPath: /run/monitor
+            - name: monitor-log
+              mountPath: /var/log/monitor
+          resources:
+            requests:
+              cpu: '0'
+            limits:
+              cpu: '80m'      # base 25m + 55m reserve
+
+      volumes:
+        - name: monitor-sock
+          emptyDir:
+            medium: Memory
+        - name: monitor-sock-prioritized
+          emptyDir:
+            medium: Memory
+        - name: monitor-log
+          emptyDir: {}

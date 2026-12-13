@@ -1,4 +1,4 @@
-FROM yoongunwo/ebpf:1.1-libbpf
+# FROM libbpf image
 
 WORKDIR /app
 

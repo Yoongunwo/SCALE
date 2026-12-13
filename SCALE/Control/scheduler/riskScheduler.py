@@ -20,20 +20,27 @@ class PodState:
 class RiskScheduler:
     def __init__(
         self,
-        # EMA
-        net_gamma: float = 0.02,      
-        cpu_gamma: float = 0.02,
+        # Defaults are the parameters of the paper.
+        # EWMA smoothing factors (network, CPU)
+        net_gamma: float = 0.01,
+        cpu_gamma: float = 0.04,
 
-        net_min: float = 1024.0,      
-        b0: float = 1.0,              
-        b1: float = 2.0,              
+        # Below net_min bytes/s the network is treated as idle (score 0)
+        net_min: float = 1024.0,
+        # Network gate: opens at burst ratio b0 (b_on), fully open at b1 (b_off)
+        b0: float = 0.10,
+        b1: float = 0.30,
 
-        cpu_margin: float = 0.25,     
+        # CPU up to (1 + cpu_margin) x baseline counts as normal
+        cpu_margin: float = 0.25,
 
-        lam: float = 2.0,
-        th_on: float = 2.0,
+        lam: float = 3.0,
+        # Activation thresholds: 3.0 / 0.8 for burst workloads,
+        # 0.12 / 0.10 for the MITRE ATT&CK scenarios
+        th_on: float = 3.0,
         th_off: float = 0.8,
-        k_on: int = 2,
+        # Consecutive intervals above th_on / below th_off to switch
+        k_on: int = 4,
         k_off: int = 3,
 
         freeze_baseline_when_bursty: bool = True,

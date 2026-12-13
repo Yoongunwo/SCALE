@@ -18,7 +18,6 @@ struct {
     __type(key, u64);         // (gpid << 32) | syscall_nr
     __type(value, u32);       // index into prog_array_map
     __uint(max_entries, MAX_TRACKED_ENTRIES);
-    __uint(pinning, LIBBPF_PIN_BY_NAME);
 } pid_syscall_to_index SEC(".maps");
 
 struct {
@@ -26,7 +25,6 @@ struct {
     __type(key, u32);
     __type(value, u32);
     __uint(max_entries, MAX_TRACKED_ENTRIES);
-    __uint(pinning, LIBBPF_PIN_BY_NAME);
 } prog_array_map SEC(".maps");
 
 // struct {

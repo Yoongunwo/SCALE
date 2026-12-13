@@ -49,7 +49,7 @@ spec:
         type: DirectoryOrCreate
     - name: log
       hostPath:
-        path: /home/yoon/eaudit
+        path: /var/log/eaudit  # host directory for logs
         type: DirectoryOrCreate
   nodeSelector:
     kubernetes.io/hostname: # node name

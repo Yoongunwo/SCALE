@@ -21,52 +21,45 @@ spec:
               cpu: '170m'
             limits:
               cpu: '170m'
+        # Monitoring Container. Unprivileged: it only consumes the ring buffer fd
+        # handed over by the Manager (Control) through /run/monitor/ringbuf.sock.
+        # Ring buffer size is set on the Manager side (RINGBUF_POW2, default 20).
         - name: proxy
           image: # SCALE Image
           imagePullPolicy: Always
+          # env:
+          #   - name: RINGBUF_POLL_MS
+          #     value: '50'
           securityContext:
-            privileged: true
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            readOnlyRootFilesystem: true
             capabilities:
-              add:
-                - CAP_BPF
+              drop:
+                - ALL
             seccompProfile:
-              type: Unconfined
-          env:
-            - name: RINGBUF_POW2
-              value: '20'
+              type: RuntimeDefault
           volumeMounts:
-            - name: syscallname
-              mountPath: /usr/include/x86_64-linux-gnu/asm
-            - name: sys
-              mountPath: /sys
-            - name: debugfs
-              mountPath: /sys/kernel/debug
-            - name: modules
-              mountPath: /lib/modules
-            - name: bpf
-              mountPath: /sys/fs/bpf
-              mountPropagation: Bidirectional
+            # The Manager connects to /run/monitor/ringbuf.sock via /proc/<pid>/root
+            - name: monitor-sock
+              mountPath: /run/monitor
+            # syscall_log.txt (working directory of the container)
+            - name: monitor-log
+              mountPath: /var/log/monitor
           resources:
             requests:
               cpu: '60m'
             limits:
               cpu: '60m'
       volumes:
-        - name: syscallname
-          hostPath:
-            path: /usr/include/x86_64-linux-gnu/asm
-        - name: sys
-          hostPath:
-            path: /sys
-        - name: debugfs
-          hostPath:
-            path: /sys/kernel/debug
-        - name: modules
-          hostPath:
-            path: /lib/modules
-        - name: bpf
-          hostPath:
-            path: /sys/fs/bpf
-            type: DirectoryOrCreate
+        # Mounted only into the proxy container, so the application cannot reach the socket
+        - name: monitor-sock
+          emptyDir:
+            medium: Memory
+        - name: monitor-log
+          emptyDir: {}
       nodeSelector:
         kubernetes.io/hostname: w-1

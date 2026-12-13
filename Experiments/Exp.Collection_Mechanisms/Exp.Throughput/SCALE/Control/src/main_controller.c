@@ -1,5 +1,6 @@
 // main_controller.c
 #include "dispatcher.skel.h"
+#include "container_probe.skel.h"
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <jansson.h>
@@ -17,173 +18,282 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/sysinfo.h>  // get_nprocs()
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 
-#define MAX_PAIRS 100 
 
-struct pid_ip_pair {
-    uint32_t ip;
-    uint32_t pid;
-};
-
-#define PIN_BASE_PATH "/sys/fs/bpf/"
-#define PROG_PREFIX  "syscall_prog_"
 #define SYSCALL_JSON "./x86-64_ABI.json"
 
-int extract_string_from_json(const char *cmd, const char *field, char *output, size_t len) {
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return -1;
+// ---------------------------------------------------------------------------
+// Initialization (privilege-separated design)
+// The Manager loads one Container-Specific Probe set (container_probe.bpf.c)
+// per pod, each with its own ring buffer, and hands only the ring buffer fd to
+// the pod's unprivileged monitor (proxy) over a Unix socket (SCM_RIGHTS).
+// The Invocation Map is not pinned: only this process holds its fds.
+//
+// Environment:
+//  RINGBUF_POW2  ring buffer size of each pod as a power of two
+//                (default: the template's RINGBUF_SIZE, 1 MiB)
+// ---------------------------------------------------------------------------
+#define MAX_PODS 100
 
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        char *pos = strstr(line, field);
-        if (pos) {
-            char *colon = strchr(pos, ':');
-            if (!colon) continue;
-            char *start = strchr(colon, '\"');
-            if (!start) continue;
-            start++;
-            char *end = strchr(start, '\"');
-            if (!end) continue;
+// Ring buffer size must be a power of two and a multiple of the page size.
+#define RINGBUF_POW2_MIN 12
+#define RINGBUF_POW2_MAX 30
 
-            size_t copy_len = end - start;
-            if (copy_len >= len) copy_len = len - 1;
-            strncpy(output, start, copy_len);
-            output[copy_len] = '\0';
-            pclose(fp);
-            return 0;
-        }
+// Socket path inside the monitor container. The Manager reaches it through
+// /proc/<monitor pid>/root, so the monitor needs no hostPath mount.
+#define MONITOR_SOCK      "/run/monitor/ringbuf.sock"
+#define ATTACH_RETRY_SEC  30    // the monitor may not be listening yet
+#define REPLY_TIMEOUT_SEC 10
+
+// Must match Sidecar
+#define RB_HANDOFF_MAGIC 0x52494e47  // "RING"
+enum { RB_OP_ATTACH = 1, RB_OP_RELEASE = 2 };
+
+struct rb_handoff {
+    uint32_t magic;
+    uint32_t op;
+    uint32_t size;      // ring buffer max_entries; the monitor cannot query it without bpf()
+};
+
+struct pod_target {
+    uint32_t monitor_pid;   // init PID of the proxy container
+    uint32_t pid;           // application PID traced by the dispatcher
+};
+
+static uint32_t rb_size_req;        // 0 keeps the template's size
+
+// The attached dispatcher holds ~2 fds per syscall (prog + perf event), and a
+// pod's probe set needs ~344 more while it is loaded: over the default 1024.
+static void bump_nofile_limit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+            perror("setrlimit(RLIMIT_NOFILE)");
     }
-
-    pclose(fp);
-    return -1;
 }
 
-int create_pid_to_podip_map(struct pid_ip_pair *out_pairs, int *out_count) {
-    FILE *ps = popen("crictl ps --name '^proxy$' | awk 'NR>1 {print $1}'", "r");
+static uint32_t ringbuf_size_from_env(void) {
+    const char *env = getenv("RINGBUF_POW2");
+    if (!env || !*env) return 0;
+    int pow2 = atoi(env);
+    if (pow2 < RINGBUF_POW2_MIN || pow2 > RINGBUF_POW2_MAX) {
+        fprintf(stderr, "[-] Invalid RINGBUF_POW2=%s (allowed %d-%d), using default\n",
+                env, RINGBUF_POW2_MIN, RINGBUF_POW2_MAX);
+        return 0;
+    }
+    return 1u << pow2;
+}
+
+static json_t *run_json(const char *cmd) {
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return NULL;
+    json_error_t error;
+    json_t *root = json_loadf(fp, 0, &error);
+    pclose(fp);
+    if (!root)
+        fprintf(stderr, "  [!] Failed to parse output of '%s': %s\n", cmd, error.text);
+    return root;
+}
+
+// First line of a command's output
+static int run_line(const char *cmd, char *out, size_t len) {
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return -1;
+    int ok = fgets(out, len, fp) != NULL;
+    pclose(fp);
+    if (!ok) return -1;
+    out[strcspn(out, "\n")] = '\0';
+    return out[0] ? 0 : -1;
+}
+
+static int find_target_pid(const char *sandbox_id) {
+    char cmd[256], line[64];
+    snprintf(cmd, sizeof(cmd),
+             "ps -ef | grep containerd-shim | grep %s | grep -v grep | awk '{print $2}'", sandbox_id);
+    if (run_line(cmd, line, sizeof(line)) != 0) return -1;
+    int shim_pid = atoi(line);
+    if (shim_pid <= 0) return -1;
+    printf("[INFO] containerd-shim PID: %d\n", shim_pid);
+
+    snprintf(cmd, sizeof(cmd),
+             "pstree -ap %d | grep -E 'sys_generator|postmark' | grep -o ',[0-9]*' | tr -d ','", shim_pid);
+    if (run_line(cmd, line, sizeof(line)) != 0) return -1;
+    int pid = atoi(line);
+    return pid > 0 ? pid : -1;
+}
+
+// One entry per running proxy container: its PID and the application PID of its pod.
+int find_pod_targets(struct pod_target *out, int *out_count) {
+    FILE *ps = popen("crictl ps --name '^proxy$' -q", "r");
     if (!ps) {
         perror("popen(crictl ps)");
         return 1;
     }
 
-    int pair_index = 0;
+    int n = 0;
     char container_id[128];
-
-    while (fgets(container_id, sizeof(container_id), ps)) {
+    while (n < MAX_PODS && fgets(container_id, sizeof(container_id), ps)) {
         container_id[strcspn(container_id, "\n")] = '\0';
         printf("[INFO] Found proxy container ID: %s\n", container_id);
 
-        // 1. Get sandbox ID
-        char sandbox_id[128], cmd[256];
+        char cmd[256], sandbox_id[128];
         snprintf(cmd, sizeof(cmd), "crictl inspect %s", container_id);
-        if (extract_string_from_json(cmd, "sandboxID", sandbox_id, sizeof(sandbox_id)) != 0) {
-            fprintf(stderr, "  [!] Failed to extract sandboxID\n");
+        json_t *root = run_json(cmd);
+        json_t *info = json_object_get(root, "info");
+        const char *sandbox = json_string_value(json_object_get(info, "sandboxID"));
+        json_int_t monitor_pid = json_integer_value(json_object_get(info, "pid"));
+        if (!sandbox || monitor_pid <= 0) {
+            fprintf(stderr, "  [!] Failed to read sandboxID/pid of %s\n", container_id);
+            json_decref(root);
             continue;
         }
+        snprintf(sandbox_id, sizeof(sandbox_id), "%s", sandbox);
+        json_decref(root);
 
-        // 2. Get Pod IP
-        char pod_ip_str[64];
-        snprintf(cmd, sizeof(cmd), "crictl inspectp %s", sandbox_id);
-        if (extract_string_from_json(cmd, "ip", pod_ip_str, sizeof(pod_ip_str)) != 0) {
-            fprintf(stderr, "  [!] Failed to extract Pod IP\n");
+        int pid = find_target_pid(sandbox_id);
+        if (pid <= 0) {
+            fprintf(stderr, "  [!] No application process found in sandbox %s\n", sandbox_id);
             continue;
         }
-        printf("[INFO] pod IP: %s\n", pod_ip_str);
-
-        struct in_addr addr;
-        if (!inet_aton(pod_ip_str, &addr)) {
-            fprintf(stderr, "  [!] Invalid IP format\n");
-            continue;
-        }
-        uint32_t ip_int = ntohl(addr.s_addr);
-
-        // 3. Find containerd-shim PID for the sandbox
-        snprintf(cmd, sizeof(cmd),
-                 "ps -ef | grep containerd-shim | grep %s | grep -v grep | awk '{print $2}'",
-                 sandbox_id);
-        FILE *shim_ps = popen(cmd, "r");
-        if (!shim_ps || !fgets(cmd, sizeof(cmd), shim_ps)) {
-            fprintf(stderr, "  [!] Failed to get containerd-shim PID for sandbox %s\n", sandbox_id);
-            if (shim_ps) pclose(shim_ps);
-            continue;
-        }
-        pclose(shim_ps);
-
-        int shim_pid = atoi(cmd);
-        if (shim_pid <= 0) {
-            fprintf(stderr, "  [!] Invalid shim PID\n");
-            continue;
-        }
-        printf("[INFO] containerd-shim PID: %d\n", shim_pid);
-
-        // 4. Collect all PIDs under the shim process tree
-        snprintf(cmd, sizeof(cmd),
-                "pstree -ap %d | grep -E 'sys_generator|postmark' | grep -o ',[0-9]*' | tr -d ','", shim_pid);
-        
-        FILE *pstree = popen(cmd, "r");
-        if (!pstree) {
-            perror("popen(pstree)");
-            printf("[INFO] Failed to get pstree for PID %d\n", shim_pid);
-            continue;
-        }
-
-        char pid_line[64];
-        if(fgets(pid_line, sizeof(pid_line), pstree)){
-            int pid = atoi(pid_line);
-            if (pid > 0) {
-                printf("[INFO] Mapped IP %s -> PID %d\n", pod_ip_str, pid);
-                out_pairs[pair_index].ip = ip_int;
-                out_pairs[pair_index].pid = pid;
-                pair_index++;
-            }
-        }
-        pclose(pstree);
+        printf("[INFO] Mapped proxy PID %lld -> application PID %d\n", (long long)monitor_pid, pid);
+        out[n].monitor_pid = (uint32_t)monitor_pid;
+        out[n].pid = (uint32_t)pid;
+        n++;
     }
 
     pclose(ps);
-    *out_count = pair_index;
-    printf("[+] PID to PodIP map populated.\n");
+    *out_count = n;
+    printf("[+] %d pod(s) found.\n", n);
     return 0;
 }
 
-void register_programs(int hash_fd, int prog_array_fd, json_t *syscalls, struct pid_ip_pair *pairs, int count) {
+// Send ATTACH (with fd) or RELEASE to a monitor and wait for its status.
+static int monitor_request(int monitor_pid, uint32_t op, int fd, uint32_t size, int retry_sec) {
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/%d/root%s", monitor_pid, MONITOR_SOCK);
+
+    int sock = -1;
+    for (int attempt = 0; ; attempt++) {
+        sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sock < 0) {
+            perror("socket");
+            return -1;
+        }
+        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) break;
+        close(sock);
+        sock = -1;
+        if (attempt >= retry_sec) {
+            fprintf(stderr, "[-] Monitor socket not reachable: %s\n", addr.sun_path);
+            return -1;
+        }
+        sleep(1);
+    }
+
+    struct timeval tv = { .tv_sec = REPLY_TIMEOUT_SEC };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct rb_handoff msg = { .magic = RB_HANDOFF_MAGIC, .op = op, .size = size };
+    struct iovec iov = { .iov_base = &msg, .iov_len = sizeof(msg) };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1 };
+    if (fd >= 0) {
+        mh.msg_control = ctrl.buf;
+        mh.msg_controllen = sizeof(ctrl.buf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+    }
+
+    int32_t status = -1;
+    if (sendmsg(sock, &mh, 0) != sizeof(msg)) {
+        perror("sendmsg");
+    } else if (read(sock, &status, sizeof(status)) != sizeof(status)) {
+        fprintf(stderr, "[-] No reply from %s\n", addr.sun_path);
+        status = -1;
+    }
+    close(sock);
+    return status;
+}
+// Load a probe set with a fresh ring buffer and hand the ring buffer to the monitor.
+static struct container_probe_bpf *prepare_probe(int monitor_pid) {
+    struct container_probe_bpf *probe = container_probe_bpf__open();
+    if (!probe) return NULL;
+    if (rb_size_req && bpf_map__set_max_entries(probe->maps.ringbuf_local, rb_size_req) != 0) {
+        fprintf(stderr, "[-] Failed to set ring buffer size %u\n", rb_size_req);
+        goto fail;
+    }
+    if (container_probe_bpf__load(probe) != 0) {
+        fprintf(stderr, "[-] Failed to load container probe\n");
+        goto fail;
+    }
+
+    int rb_fd = bpf_map__fd(probe->maps.ringbuf_local);
+    uint32_t rb_size = bpf_map__max_entries(probe->maps.ringbuf_local);
+    if (monitor_request(monitor_pid, RB_OP_ATTACH, rb_fd, rb_size, ATTACH_RETRY_SEC) != 0) {
+        fprintf(stderr, "[-] Monitor %d rejected the ring buffer\n", monitor_pid);
+        goto fail;
+    }
+    printf("[+] Ring buffer (%u bytes) handed to monitor PID %d\n", rb_size, monitor_pid);
+    return probe;
+
+fail:
+    container_probe_bpf__destroy(probe);
+    return NULL;
+}
+
+void register_pods(int hash_fd, int prog_array_fd, json_t *syscalls, struct pod_target *pods, int count) {
     size_t index;
     json_t *entry;
 
     static uint32_t next_index = 0;
     for (int i = 0; i < count; i++) {
-        uint32_t ip = pairs[i].ip;
-        uint32_t pid = pairs[i].pid;
+        uint32_t pid = pods[i].pid;
+        struct container_probe_bpf *probe = prepare_probe(pods[i].monitor_pid);
+        if (!probe) continue;
 
         json_array_foreach(syscalls, index, entry) {
             json_t *name = json_object_get(entry, "name");
             json_t *number = json_object_get(entry, "number");
             if (!json_is_string(name) || !json_is_integer(number)) continue;
-    
+
             const char *syscall = json_string_value(name);
             int syscall_nr = json_integer_value(number);
-    
-            char pin_path[256];
-            snprintf(pin_path, sizeof(pin_path), "%s%s%s_%u", PIN_BASE_PATH, PROG_PREFIX, syscall, ip);
-            printf("[+] program path: %s\n", pin_path);
-            int prog_fd = bpf_obj_get(pin_path);
+
+            char prog_name[64];
+            snprintf(prog_name, sizeof(prog_name), "handle_%s", syscall);
+            struct bpf_program *prog = bpf_object__find_program_by_name(probe->obj, prog_name);
+            int prog_fd = prog ? bpf_program__fd(prog) : -1;
             if (prog_fd < 0) {
-                fprintf(stderr, "[-] Failed to get pinned prog: %s\n", pin_path);
+                fprintf(stderr, "[-] No probe program: %s\n", prog_name);
                 continue;
             }
-    
+
             uint64_t key = ((uint64_t)pid << 32) | syscall_nr;
             uint32_t index_in_array = next_index++;
-    
+
             if (bpf_map_update_elem(hash_fd, &key, &index_in_array, BPF_ANY) != 0)
                 fprintf(stderr, "[-] Failed to map hash[%lu] = %u\n", key, index_in_array);
-    
+
             if (bpf_map_update_elem(prog_array_fd, &index_in_array, &prog_fd, BPF_ANY) != 0)
                 fprintf(stderr, "[-] Failed to map prog_array[%u] = fd %d\n", index_in_array, prog_fd);
             else
-                printf("[+] Registered (%d, %d) -> index %u -> fd %d\n", pid, syscall_nr, index_in_array, prog_fd);
-
-            close(prog_fd);
+                printf("[+] Registered (%d, %d) -> index %u -> %s\n", pid, syscall_nr, index_in_array, prog_name);
         }
+
+        // prog_array_map now holds the probes, and the probes plus the monitor's
+        // fd hold the ring buffer, so the Manager can drop its own fds here.
+        container_probe_bpf__destroy(probe);
     }
 }
 
@@ -197,6 +307,9 @@ int pin_map(struct bpf_map *map, const char *path) {
 }
 
 int main() {
+    bump_nofile_limit();
+    rb_size_req = ringbuf_size_from_env();
+
     struct dispatcher_bpf *skel = dispatcher_bpf__open_and_load();
     if (!skel) {
         fprintf(stderr, "[-] Failed to load dispatcher BPF\n");
@@ -237,11 +350,11 @@ int main() {
         return 1;
     }
     
-    struct pid_ip_pair pairs[MAX_PAIRS];
+    struct pod_target pods[MAX_PODS];
     int count = 0;
-    create_pid_to_podip_map(pairs, &count);
+    find_pod_targets(pods, &count);
 
-    register_programs(hash_fd, prog_fd, syscalls, pairs, count);
+    register_pods(hash_fd, prog_fd, syscalls, pods, count);
 
     while (1) {
         printf("\n[*] Press ENTER to quit...\n");
