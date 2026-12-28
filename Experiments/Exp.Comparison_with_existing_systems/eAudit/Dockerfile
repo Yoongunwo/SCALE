@@ -1,4 +1,4 @@
-# FROM libbpf image
+FROM yoongunwo/ebpf:1.0-u22-bcc
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -24,4 +24,6 @@ RUN make all
 COPY docker-entrypoint.sh /usr/local/bin/eaudit-entrypoint
 RUN chmod +x /usr/local/bin/eaudit-entrypoint
 
+# ENTRYPOINT ["/usr/local/bin/eaudit-entrypoint"]
+# sleep infinity
 CMD ["sleep", "infinity"]
